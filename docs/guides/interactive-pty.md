@@ -210,7 +210,7 @@ await using var conn = await sandbox.Pty.ConnectAsync(sessionId, new PtyConnectO
 
 All five SDKs automatically forward endpoint headers (`X-EXECD-ACCESS-TOKEN` and gateway routing headers) on both REST lifecycle requests and the WebSocket upgrade handshake, and attach `OPEN-SANDBOX-API-KEY` only when `useServerProxy` is enabled (stripping sensitive headers on cross-origin redirects).
 
-In browser runtimes where standard `WebSocket` constructors cannot attach custom HTTP headers, the JavaScript/TypeScript SDK automatically encodes `X-EXECD-ACCESS-TOKEN` (when it is unpadded RFC 4648 §5 base64url) using `execd`'s native `Sec-WebSocket-Protocol` bearer entry (`["opensandbox-pty", "base64url.bearer.execd.opensandbox.<token>"]`), while using standard HTTP headers on Node.js (`undici`).
+In browser runtimes where standard two-argument `WebSocket` constructors cannot attach custom HTTP headers, the JavaScript/TypeScript SDK automatically encodes `X-EXECD-ACCESS-TOKEN` using `execd`'s native `Sec-WebSocket-Protocol` bearer entry (`["opensandbox-pty", "base64url.bearer.execd.opensandbox.<token>"]`), while using standard HTTP headers on Node.js (`undici`). Standard browser WebSockets cannot attach server-proxy or header-routed gateway credentials (`OPEN-SANDBOX-API-KEY` with `useServerProxy: true`, `OpenSandbox-Secure-Access`, `OpenSandbox-Ingress-To`, or `Authorization`), so the JavaScript SDK explicitly rejects those combinations with `InvalidArgumentException` on browser WebSockets; connect directly or through domain- or URI-routed ingress with `X-EXECD-ACCESS-TOKEN` from browsers, or terminate `OPEN-SANDBOX-API-KEY` in a server-side backend/Node.js runtime.
 
 ## Wire protocol summary
 

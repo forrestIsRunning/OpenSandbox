@@ -193,6 +193,7 @@ export class DefaultAdapterFactory implements AdapterFactory {
       baseUrl: opts.execdBaseUrl,
       headers,
       requestTimeoutSeconds: opts.connectionConfig.requestTimeoutSeconds,
+      useServerProxy: opts.connectionConfig.useServerProxy,
     });
 
     return {

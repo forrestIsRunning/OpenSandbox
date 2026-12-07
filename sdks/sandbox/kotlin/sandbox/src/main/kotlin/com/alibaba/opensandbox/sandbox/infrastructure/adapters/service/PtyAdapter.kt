@@ -64,15 +64,18 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.time.Duration
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import com.alibaba.opensandbox.sandbox.api.models.execd.CreatePtySessionRequest as CreatePtySessionRequestApi
 
 private const val API_KEY_HEADER = "OPEN-SANDBOX-API-KEY"
 private const val NORMAL_CLOSURE_CODE = 1000
 private const val PROTOCOL_ERROR_CODE = 1002
 private const val MAX_WS_REDIRECTS = 20
+private const val MAX_PTY_DIMENSION = 65535
+private const val CONTROL_FRAME_BYTE_COST = 64L
 private val REDIRECT_STATUS_CODES = setOf(300, 301, 302, 303, 307, 308)
 
 private fun isProtectedRedirectHeader(name: String): Boolean =
@@ -172,6 +175,12 @@ internal class PtyAdapter(
         if (options.since != null && options.since < 0L) {
             throw InvalidArgumentException("since must be >= 0, got ${options.since}")
         }
+        if (options.maxBufferedFrames <= 0) {
+            throw InvalidArgumentException("maxBufferedFrames must be > 0, got ${options.maxBufferedFrames}")
+        }
+        if (options.maxBufferedBytes <= 0L) {
+            throw InvalidArgumentException("maxBufferedBytes must be > 0, got ${options.maxBufferedBytes}")
+        }
 
         val wsUrl = buildWsHttpUrl(sessionId, options)
         val timeout = options.handshakeTimeout ?: httpClientProvider.config.requestTimeout
@@ -193,7 +202,11 @@ internal class PtyAdapter(
                 .header("Sec-WebSocket-Protocol", PTY_WEBSOCKET_PROTOCOL)
                 .build()
 
-        val connection = OkHttpPtyConnection()
+        val connection =
+            OkHttpPtyConnection(
+                maxBufferedFrames = options.maxBufferedFrames,
+                maxBufferedBytes = options.maxBufferedBytes,
+            )
         connection.attach(wsHttpClient, request, timeoutMillis)
         return connection
     }
@@ -385,17 +398,130 @@ private data class OutboundPingControl(
     val type: String = "ping",
 )
 
-private sealed interface QueueItem {
-    data class Frame(val frame: PtyFrame) : QueueItem
+private fun frameByteCost(frame: PtyFrame): Long =
+    when (frame) {
+        is PtyFrame.Output -> maxOf(1L, frame.byteSize.toLong())
+        else -> CONTROL_FRAME_BYTE_COST
+    }
 
-    data class Failure(val error: SandboxException) : QueueItem
+private class BoundedPtyFrameQueue(
+    private val maxBufferedFrames: Int,
+    private val maxBufferedBytes: Long,
+) {
+    private val lock = ReentrantLock()
+    private val notEmpty = lock.newCondition()
+    private val notFull = lock.newCondition()
+    private val frames = ArrayDeque<PtyFrame>()
+    private var queuedBytes: Long = 0L
+    private var closedForEnqueue: Boolean = false
+    private var streamEnded: Boolean = false
+    private var streamFailure: SandboxException? = null
 
-    data object End : QueueItem
+    fun enqueueFrame(frame: PtyFrame): Boolean {
+        val cost = frameByteCost(frame)
+        lock.withLock {
+            while (!closedForEnqueue &&
+                frames.isNotEmpty() &&
+                (frames.size >= maxBufferedFrames || queuedBytes + cost > maxBufferedBytes)
+            ) {
+                try {
+                    notFull.await()
+                } catch (e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return false
+                }
+            }
+            if (closedForEnqueue) {
+                return false
+            }
+            frames.addLast(frame)
+            queuedBytes += cost
+            notEmpty.signal()
+            return true
+        }
+    }
+
+    fun markRemoteEnd() {
+        lock.withLock {
+            closedForEnqueue = true
+            streamEnded = true
+            notFull.signalAll()
+            notEmpty.signalAll()
+        }
+    }
+
+    fun markLocallyClosed() {
+        lock.withLock {
+            closedForEnqueue = true
+            streamEnded = true
+            streamFailure = null
+            frames.clear()
+            queuedBytes = 0L
+            notFull.signalAll()
+            notEmpty.signalAll()
+        }
+    }
+
+    fun markFailure(error: SandboxException) {
+        lock.withLock {
+            closedForEnqueue = true
+            if (streamFailure == null && !streamEnded) {
+                streamFailure = error
+            }
+            notFull.signalAll()
+            notEmpty.signalAll()
+        }
+    }
+
+    fun pollFrame(timeout: Duration?): PtyFrame? {
+        var remainingNanos = timeout?.toNanos() ?: 0L
+        lock.withLock {
+            while (frames.isEmpty() && streamFailure == null && !streamEnded) {
+                try {
+                    if (timeout == null) {
+                        notEmpty.await()
+                    } else {
+                        if (remainingNanos <= 0L) {
+                            throw SandboxTimeoutException(
+                                message = "Timed out waiting for next PTY WebSocket frame after $timeout",
+                                isRetryable = false,
+                            )
+                        }
+                        remainingNanos = notEmpty.awaitNanos(remainingNanos)
+                    }
+                } catch (e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw SandboxInternalException("Interrupted while reading PTY WebSocket frame", e)
+                }
+            }
+
+            if (frames.isNotEmpty()) {
+                val frame = frames.removeFirst()
+                queuedBytes -= frameByteCost(frame)
+                notFull.signalAll()
+                return frame
+            }
+
+            streamFailure?.let { throw it }
+            return null
+        }
+    }
+
+    fun bufferedFrameCount(): Int = lock.withLock { frames.size }
+
+    fun bufferedByteCount(): Long = lock.withLock { queuedBytes }
 }
 
-private class OkHttpPtyConnection : WebSocketListener(), PtyConnection {
+internal class OkHttpPtyConnection(
+    maxBufferedFrames: Int,
+    maxBufferedBytes: Long,
+) : WebSocketListener(), PtyConnection {
     private val openLatch = CountDownLatch(1)
-    private val queue = LinkedBlockingQueue<QueueItem>()
+    private val queue =
+        BoundedPtyFrameQueue(
+            maxBufferedFrames = maxBufferedFrames,
+            maxBufferedBytes = maxBufferedBytes,
+        )
     private val sendLock = Any()
     private val readLock = Any()
     private val closedLocally = AtomicBoolean(false)
@@ -408,15 +534,16 @@ private class OkHttpPtyConnection : WebSocketListener(), PtyConnection {
     private var handshakeError: SandboxException? = null
 
     @Volatile
-    private var terminalState: QueueItem? = null
-
-    @Volatile
     override var closeCode: Int? = null
         private set
 
     @Volatile
     override var closeReason: String? = null
         private set
+
+    internal fun bufferedFrameCount(): Int = queue.bufferedFrameCount()
+
+    internal fun bufferedByteCount(): Long = queue.bufferedByteCount()
 
     fun attach(
         client: OkHttpClient,
@@ -479,22 +606,18 @@ private class OkHttpPtyConnection : WebSocketListener(), PtyConnection {
         }
         when (raw[0]) {
             PTY_FRAME_STDOUT -> {
-                queue.offer(
-                    QueueItem.Frame(
-                        PtyFrame.Output(
-                            channel = PtyOutputChannel.STDOUT,
-                            data = raw.copyOfRange(1, raw.size),
-                        ),
+                queue.enqueueFrame(
+                    PtyFrame.Output(
+                        channel = PtyOutputChannel.STDOUT,
+                        data = raw.copyOfRange(1, raw.size),
                     ),
                 )
             }
             PTY_FRAME_STDERR -> {
-                queue.offer(
-                    QueueItem.Frame(
-                        PtyFrame.Output(
-                            channel = PtyOutputChannel.STDERR,
-                            data = raw.copyOfRange(1, raw.size),
-                        ),
+                queue.enqueueFrame(
+                    PtyFrame.Output(
+                        channel = PtyOutputChannel.STDERR,
+                        data = raw.copyOfRange(1, raw.size),
                     ),
                 )
             }
@@ -504,13 +627,11 @@ private class OkHttpPtyConnection : WebSocketListener(), PtyConnection {
                     return
                 }
                 val offset = ByteBuffer.wrap(raw, 1, 8).order(ByteOrder.BIG_ENDIAN).long
-                queue.offer(
-                    QueueItem.Frame(
-                        PtyFrame.Output(
-                            channel = PtyOutputChannel.REPLAY,
-                            data = raw.copyOfRange(9, raw.size),
-                            offset = offset,
-                        ),
+                queue.enqueueFrame(
+                    PtyFrame.Output(
+                        channel = PtyOutputChannel.REPLAY,
+                        data = raw.copyOfRange(9, raw.size),
+                        offset = offset,
                     ),
                 )
             }
@@ -546,41 +667,33 @@ private class OkHttpPtyConnection : WebSocketListener(), PtyConnection {
 
         when (frameType) {
             "connected" -> {
-                queue.offer(
-                    QueueItem.Frame(
-                        PtyFrame.Connected(
-                            sessionId = obj["session_id"]?.jsonPrimitive?.content.orEmpty(),
-                            mode = obj["mode"]?.jsonPrimitive?.content.orEmpty(),
-                            role = obj["role"]?.jsonPrimitive?.content.orEmpty(),
-                        ),
+                queue.enqueueFrame(
+                    PtyFrame.Connected(
+                        sessionId = obj["session_id"]?.jsonPrimitive?.content.orEmpty(),
+                        mode = obj["mode"]?.jsonPrimitive?.content.orEmpty(),
+                        role = obj["role"]?.jsonPrimitive?.content.orEmpty(),
                     ),
                 )
             }
             "pong" -> {
-                queue.offer(
-                    QueueItem.Frame(
-                        PtyFrame.Pong(
-                            timestamp = obj["timestamp"]?.jsonPrimitive?.longOrNull,
-                        ),
+                queue.enqueueFrame(
+                    PtyFrame.Pong(
+                        timestamp = obj["timestamp"]?.jsonPrimitive?.longOrNull,
                     ),
                 )
             }
             "exit" -> {
-                queue.offer(
-                    QueueItem.Frame(
-                        PtyFrame.Exit(
-                            exitCode = obj["exit_code"]?.jsonPrimitive?.intOrNull ?: 0,
-                        ),
+                queue.enqueueFrame(
+                    PtyFrame.Exit(
+                        exitCode = obj["exit_code"]?.jsonPrimitive?.intOrNull ?: 0,
                     ),
                 )
             }
             "error" -> {
-                queue.offer(
-                    QueueItem.Frame(
-                        PtyFrame.Error(
-                            code = obj["code"]?.jsonPrimitive?.content.orEmpty(),
-                            error = obj["error"]?.jsonPrimitive?.content.orEmpty(),
-                        ),
+                queue.enqueueFrame(
+                    PtyFrame.Error(
+                        code = obj["code"]?.jsonPrimitive?.content.orEmpty(),
+                        error = obj["error"]?.jsonPrimitive?.content.orEmpty(),
                     ),
                 )
             }
@@ -597,7 +710,7 @@ private class OkHttpPtyConnection : WebSocketListener(), PtyConnection {
     ) {
         recordClose(code, reason)
         runCatching { webSocket.close(code, reason) }
-        queue.offer(QueueItem.End)
+        queue.markRemoteEnd()
     }
 
     override fun onClosed(
@@ -606,7 +719,7 @@ private class OkHttpPtyConnection : WebSocketListener(), PtyConnection {
         reason: String,
     ) {
         recordClose(code, reason)
-        queue.offer(QueueItem.End)
+        queue.markRemoteEnd()
     }
 
     override fun onFailure(
@@ -629,14 +742,14 @@ private class OkHttpPtyConnection : WebSocketListener(), PtyConnection {
         if (!handshakeCompleted.get()) {
             handshakeError = sandboxException
             openLatch.countDown()
-            queue.offer(QueueItem.Failure(sandboxException))
+            queue.markFailure(sandboxException)
             return
         }
 
         if (closedLocally.get() || closeCode != null) {
-            queue.offer(QueueItem.End)
+            queue.markRemoteEnd()
         } else {
-            queue.offer(QueueItem.Failure(sandboxException))
+            queue.markFailure(sandboxException)
         }
     }
 
@@ -659,8 +772,10 @@ private class OkHttpPtyConnection : WebSocketListener(), PtyConnection {
         cols: Int,
         rows: Int,
     ) {
-        if (cols <= 0 || rows <= 0) {
-            throw InvalidArgumentException("cols and rows must be > 0, got cols=$cols, rows=$rows")
+        if (cols <= 0 || cols > MAX_PTY_DIMENSION || rows <= 0 || rows > MAX_PTY_DIMENSION) {
+            throw InvalidArgumentException(
+                "cols and rows must be between 1 and $MAX_PTY_DIMENSION, got cols=$cols, rows=$rows",
+            )
         }
         val payload =
             jsonParser.encodeToString(
@@ -701,40 +816,7 @@ private class OkHttpPtyConnection : WebSocketListener(), PtyConnection {
 
     private fun readFrameInternal(timeout: Duration?): PtyFrame? {
         synchronized(readLock) {
-            when (val terminal = terminalState) {
-                is QueueItem.End -> return null
-                is QueueItem.Failure -> throw terminal.error
-                else -> Unit
-            }
-
-            val item: QueueItem =
-                try {
-                    if (timeout == null) {
-                        queue.take()
-                    } else {
-                        val nanos = timeout.toNanos()
-                        queue.poll(nanos, TimeUnit.NANOSECONDS)
-                            ?: throw SandboxTimeoutException(
-                                message = "Timed out waiting for next PTY WebSocket frame after $timeout",
-                                isRetryable = false,
-                            )
-                    }
-                } catch (e: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    throw SandboxInternalException("Interrupted while reading PTY WebSocket frame", e)
-                }
-
-            return when (item) {
-                is QueueItem.Frame -> item.frame
-                is QueueItem.End -> {
-                    terminalState = QueueItem.End
-                    null
-                }
-                is QueueItem.Failure -> {
-                    terminalState = item
-                    throw item.error
-                }
-            }
+            return queue.pollFrame(timeout)
         }
     }
 
@@ -771,6 +853,8 @@ private class OkHttpPtyConnection : WebSocketListener(), PtyConnection {
             if (!closedLocally.compareAndSet(false, true)) {
                 return
             }
+            recordClose(NORMAL_CLOSURE_CODE, "")
+            queue.markLocallyClosed()
             val ws = webSocket
             if (ws != null) {
                 val closedGracefully = runCatching { ws.close(NORMAL_CLOSURE_CODE, "") }.getOrDefault(false)
@@ -778,8 +862,6 @@ private class OkHttpPtyConnection : WebSocketListener(), PtyConnection {
                     runCatching { ws.cancel() }
                 }
             }
-            recordClose(NORMAL_CLOSURE_CODE, "")
-            queue.offer(QueueItem.End)
         }
     }
 
@@ -816,6 +898,6 @@ private class OkHttpPtyConnection : WebSocketListener(), PtyConnection {
     ) {
         val err = SandboxInternalException(message, cause)
         runCatching { webSocket.close(PROTOCOL_ERROR_CODE, "Protocol error") }
-        queue.offer(QueueItem.Failure(err))
+        queue.markFailure(err)
     }
 }

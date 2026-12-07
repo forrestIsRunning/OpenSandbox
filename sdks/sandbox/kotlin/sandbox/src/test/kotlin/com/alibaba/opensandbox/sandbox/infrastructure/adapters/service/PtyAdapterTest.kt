@@ -358,6 +358,15 @@ class PtyAdapterTest {
             val f6 = conn.readFrame(Duration.ofSeconds(3)) as PtyFrame.Output
             assertEquals("win:132x43\n", f6.text())
 
+            conn.resize(65535, 65535)
+            val fMax = conn.readFrame(Duration.ofSeconds(3)) as PtyFrame.Output
+            assertEquals("win:65535x65535\n", fMax.text())
+
+            assertThrows<InvalidArgumentException> { conn.resize(0, 24) }
+            assertThrows<InvalidArgumentException> { conn.resize(80, -1) }
+            assertThrows<InvalidArgumentException> { conn.resize(65536, 24) }
+            assertThrows<InvalidArgumentException> { conn.resize(80, 65536) }
+
             conn.sendSignal("SIGINT")
             val f7 = conn.readFrame(Duration.ofSeconds(3)) as PtyFrame.Error
             assertEquals("READ_ONLY", f7.code)
@@ -465,8 +474,83 @@ class PtyAdapterTest {
         assertThrows<InvalidArgumentException> {
             PtyConnectOptions.builder().since(-1L).build()
         }
+        assertThrows<InvalidArgumentException> {
+            PtyConnectOptions.builder().maxBufferedFrames(0).build()
+        }
+        assertThrows<InvalidArgumentException> {
+            PtyConnectOptions.builder().maxBufferedBytes(0L).build()
+        }
         assertThrows<SandboxInternalException> {
             UnavailablePtyService.create()
         }
+    }
+
+    @Test
+    fun `bounded receive queue backpressures fast producer for slow reader and unblocks on close`() {
+        val totalFrames = 40
+        server.dispatcher =
+            object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse =
+                    MockResponse()
+                        .addHeader("Sec-WebSocket-Protocol", PTY_WEBSOCKET_PROTOCOL)
+                        .withWebSocketUpgrade(
+                            object : WebSocketListener() {
+                                override fun onOpen(
+                                    webSocket: WebSocket,
+                                    response: Response,
+                                ) {
+                                    for (idx in 0 until totalFrames) {
+                                        val payload = "chunk-$idx\n".toByteArray(Charsets.UTF_8)
+                                        val frame = ByteArray(1 + payload.size)
+                                        frame[0] = PTY_FRAME_STDOUT
+                                        System.arraycopy(payload, 0, frame, 1, payload.size)
+                                        webSocket.send(frame.toByteString())
+                                    }
+                                    webSocket.close(1000, "stream complete")
+                                }
+                            },
+                        )
+            }
+
+        val pty = newAdapter(useServerProxy = false)
+        val boundedOptions =
+            PtyConnectOptions.builder()
+                .maxBufferedFrames(4)
+                .maxBufferedBytes(128L)
+                .handshakeTimeout(Duration.ofSeconds(5))
+                .build()
+
+        pty.connect("slow-reader", boundedOptions).use { conn ->
+            val okConn = conn as OkHttpPtyConnection
+            // Give the producer time to saturate the bounded queue on the socket.
+            Thread.sleep(50)
+            assertTrue(okConn.bufferedFrameCount() <= 4)
+
+            val received = mutableListOf<String>()
+            while (true) {
+                assertTrue(okConn.bufferedFrameCount() <= 4)
+                val next = conn.readFrame(Duration.ofSeconds(3)) ?: break
+                received.add((next as PtyFrame.Output).text())
+                Thread.sleep(4)
+            }
+
+            assertEquals(totalFrames, received.size)
+            for (idx in 0 until totalFrames) {
+                assertEquals("chunk-$idx\n", received[idx])
+            }
+        }
+
+        // Closing a backpressured connection without draining frames unblocks the reader thread cleanly.
+        val tinyOptions =
+            PtyConnectOptions.builder()
+                .maxBufferedFrames(2)
+                .handshakeTimeout(Duration.ofSeconds(5))
+                .build()
+        val unconsumedConn = pty.connect("close-while-full", tinyOptions) as OkHttpPtyConnection
+        Thread.sleep(50)
+        assertTrue(unconsumedConn.bufferedFrameCount() <= 2)
+        unconsumedConn.close()
+        assertEquals(0, unconsumedConn.bufferedFrameCount())
+        assertNull(unconsumedConn.readFrame(Duration.ofSeconds(1)))
     }
 }

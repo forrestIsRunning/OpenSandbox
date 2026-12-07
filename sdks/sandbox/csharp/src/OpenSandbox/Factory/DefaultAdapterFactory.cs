@@ -102,7 +102,8 @@ public sealed class DefaultAdapterFactory : IAdapterFactory
             headers,
             options.ConnectionConfig.UserAgent,
             transferHeaderTimeout,
-            options.LoggerFactory.CreateLogger("OpenSandbox.PtyAdapter"));
+            options.LoggerFactory.CreateLogger("OpenSandbox.PtyAdapter"),
+            options.HttpClientProvider.GetOrCreateWebSocketInvoker);
 
         return new ExecdStack
         {

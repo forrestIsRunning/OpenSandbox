@@ -380,6 +380,7 @@ public sealed class Sandbox : IAsyncDisposable
         }
 
         string? sandboxId = null;
+        ExecdStack? execdStack = null;
         try
         {
             var created = await sandboxes.CreateSandboxAsync(request, cancellationToken).ConfigureAwait(false);
@@ -402,7 +403,7 @@ public sealed class Sandbox : IAsyncDisposable
             var execdBaseUrl = $"{protocol}://{endpoint.EndpointAddress}";
             var execdHeaders = MergeHeaders(connectionConfig.Headers, endpoint.Headers);
 
-            var execdStack = factory.CreateExecdStack(new CreateExecdStackOptions
+            execdStack = factory.CreateExecdStack(new CreateExecdStackOptions
             {
                 ConnectionConfig = connectionConfig,
                 ExecdBaseUrl = execdBaseUrl,
@@ -521,6 +522,7 @@ public sealed class Sandbox : IAsyncDisposable
                 success: false,
                 loggerFactory);
 
+            await DisposePtyServiceBestEffortAsync(execdStack?.Pty, logger).ConfigureAwait(false);
             httpClientProvider.Dispose();
             logger.LogError(ex, "Sandbox create flow failed");
             throw;
@@ -570,6 +572,7 @@ public sealed class Sandbox : IAsyncDisposable
 
         using var budget = new ReadinessBudget(options.ReadyTimeoutSeconds ?? Constants.DefaultReadyTimeoutSeconds, cancellationToken);
         var interval = options.HealthCheckPollingInterval ?? Constants.DefaultHealthCheckPollingIntervalMillis;
+        ExecdStack? execdStack = null;
         try
         {
             var endpoint = await budget.Endpoint(token => sandboxes.GetSandboxEndpointAsync(
@@ -581,7 +584,7 @@ public sealed class Sandbox : IAsyncDisposable
             var execdBaseUrl = $"{protocol}://{endpoint.EndpointAddress}";
             var execdHeaders = MergeHeaders(connectionConfig.Headers, endpoint.Headers);
 
-            var execdStack = adapterFactory.CreateExecdStack(new CreateExecdStackOptions
+            execdStack = adapterFactory.CreateExecdStack(new CreateExecdStackOptions
             {
                 ConnectionConfig = connectionConfig,
                 ExecdBaseUrl = execdBaseUrl,
@@ -664,6 +667,7 @@ public sealed class Sandbox : IAsyncDisposable
         catch (Exception ex)
         {
             logger.LogError(ex, "Sandbox connect flow failed: {SandboxId}", options.SandboxId);
+            await DisposePtyServiceBestEffortAsync(execdStack?.Pty, logger).ConfigureAwait(false);
             httpClientProvider.Dispose();
             throw;
         }
@@ -1079,17 +1083,49 @@ public sealed class Sandbox : IAsyncDisposable
     /// <summary>
     /// Releases resources used by this sandbox instance.
     /// </summary>
-    public ValueTask DisposeAsync()
+    public async ValueTask DisposeAsync()
     {
         if (_disposed)
         {
-            return default;
+            return;
         }
 
         _disposed = true;
         _logger.LogDebug("Disposing sandbox resources: {SandboxId}", Id);
-        _httpClientProvider.Dispose();
-        return default;
+        try
+        {
+            if (Pty is IAsyncDisposable asyncDisposablePty)
+            {
+                await asyncDisposablePty.DisposeAsync().ConfigureAwait(false);
+            }
+            else if (Pty is IDisposable disposablePty)
+            {
+                disposablePty.Dispose();
+            }
+        }
+        finally
+        {
+            _httpClientProvider.Dispose();
+        }
+    }
+
+    private static async Task DisposePtyServiceBestEffortAsync(IExecdPty? pty, ILogger logger)
+    {
+        try
+        {
+            if (pty is IAsyncDisposable asyncDisposablePty)
+            {
+                await asyncDisposablePty.DisposeAsync().ConfigureAwait(false);
+            }
+            else if (pty is IDisposable disposablePty)
+            {
+                disposablePty.Dispose();
+            }
+        }
+        catch (Exception disposeEx)
+        {
+            logger.LogWarning(disposeEx, "Failed to dispose PTY service during failure cleanup");
+        }
     }
 
     private static void ValidateHostPaths(IEnumerable<Volume>? volumes)

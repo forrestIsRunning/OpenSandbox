@@ -24,8 +24,10 @@ namespace OpenSandbox;
 /// </summary>
 public sealed class HttpClientProvider : IDisposable
 {
-    private bool _disposed;
+    private int _disposed;
     private readonly ILogger _logger;
+    private readonly object _wsInvokerLock = new();
+    private HttpMessageInvoker? _webSocketInvoker;
 
     internal HttpClientProvider(ConnectionConfig connectionConfig, ILoggerFactory loggerFactory)
     {
@@ -53,17 +55,41 @@ public sealed class HttpClientProvider : IDisposable
     /// </summary>
     public HttpClient TransferHttpClient { get; }
 
+    internal Func<HttpMessageHandler>? WebSocketInnerHandlerFactory { get; set; }
+
+    internal HttpMessageInvoker GetOrCreateWebSocketInvoker()
+    {
+        lock (_wsInvokerLock)
+        {
+            if (_disposed != 0)
+            {
+                throw new ObjectDisposedException(nameof(HttpClientProvider));
+            }
+
+            _webSocketInvoker ??= Adapters.PtyAdapter.CreateWebSocketInvoker(WebSocketInnerHandlerFactory?.Invoke());
+            return _webSocketInvoker;
+        }
+    }
+
     public void Dispose()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
         }
 
-        _disposed = true;
         _logger.LogDebug("Disposing HTTP clients for SDK instance");
         HttpClient.Dispose();
         SseHttpClient.Dispose();
         TransferHttpClient.Dispose();
+
+        HttpMessageInvoker? wsInvoker;
+        lock (_wsInvokerLock)
+        {
+            wsInvoker = _webSocketInvoker;
+            _webSocketInvoker = null;
+        }
+
+        wsInvoker?.Dispose();
     }
 }

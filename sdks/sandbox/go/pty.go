@@ -48,6 +48,7 @@ const (
 
 	defaultPTYHandshakeTimeout = 30 * time.Second
 	defaultPTYWriteTimeout     = 10 * time.Second
+	defaultPTYReadQueueSize    = 256
 )
 
 // PTYFrameType identifies the type of frame received over a PTY WebSocket session.
@@ -206,7 +207,10 @@ func (e *ExecdClient) ConnectPTYSession(ctx context.Context, sessionID string, o
 	}
 
 	ptyConn := &PTYConn{
-		conn: conn,
+		conn:       conn,
+		readCh:     make(chan ptyReadResult, defaultPTYReadQueueSize),
+		closedCh:   make(chan struct{}),
+		readerDone: make(chan struct{}),
 	}
 	conn.SetCloseHandler(func(code int, text string) error {
 		ptyConn.recordClose(code, text)
@@ -214,6 +218,7 @@ func (e *ExecdClient) ConnectPTYSession(ctx context.Context, sessionID string, o
 		_ = conn.WriteControl(websocket.CloseMessage, message, time.Now().Add(time.Second))
 		return nil
 	})
+	go ptyConn.readLoop()
 	return ptyConn, nil
 }
 
@@ -318,13 +323,24 @@ func (e *ExecdClient) buildPTYDialer(opts *PTYConnectOptions) *websocket.Dialer 
 	return &dialer
 }
 
+type ptyReadResult struct {
+	frame    *PTYFrame
+	err      error
+	terminal bool
+}
+
 // PTYConn is a thread-safe interactive PTY or pipe WebSocket connection.
 type PTYConn struct {
 	conn *websocket.Conn
 
-	writeMu   sync.Mutex
-	readMu    sync.Mutex
-	closeOnce sync.Once
+	readCh     chan ptyReadResult
+	closedCh   chan struct{}
+	readerDone chan struct{}
+
+	writeMu     sync.Mutex
+	readMu      sync.Mutex
+	terminalErr error
+	closeOnce   sync.Once
 
 	stateMu     sync.Mutex
 	closed      bool
@@ -448,6 +464,8 @@ func (c *PTYConn) writeMessage(ctx context.Context, messageType int, data []byte
 }
 
 // ReadFrame reads and decodes the next binary or JSON frame from the PTY WebSocket.
+// Canceling or expiring ctx aborts only the current ReadFrame wait without closing or poisoning
+// the underlying WebSocket connection.
 // Returns io.EOF when the connection closes cleanly (code 1000/1001 or local Close).
 // Returns *PTYCloseError when closed with an application or abnormal close code (such as 4001 TAKEN_OVER).
 func (c *PTYConn) ReadFrame(ctx context.Context) (*PTYFrame, error) {
@@ -458,51 +476,78 @@ func (c *PTYConn) ReadFrame(ctx context.Context) (*PTYFrame, error) {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
 
-	_ = c.conn.SetReadDeadline(time.Time{})
+	if c.terminalErr != nil {
+		return nil, c.terminalErr
+	}
 
-	var stopCancel chan struct{}
-	var cancelDone chan struct{}
-	if ctx.Done() != nil {
-		stopCancel = make(chan struct{})
-		cancelDone = make(chan struct{})
-		go func() {
-			defer close(cancelDone)
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-c.closedCh:
+		c.terminalErr = io.EOF
+		return nil, io.EOF
+	case res, ok := <-c.readCh:
+		if !ok {
+			if c.terminalErr == nil {
+				c.terminalErr = io.EOF
+			}
+			return nil, c.terminalErr
+		}
+		if res.err != nil {
+			if res.terminal {
+				c.terminalErr = res.err
+			}
+			return nil, res.err
+		}
+		return res.frame, nil
+	}
+}
+
+func (c *PTYConn) readLoop() {
+	defer close(c.readerDone)
+	defer close(c.readCh)
+
+	for {
+		msgType, raw, err := c.conn.ReadMessage()
+		if err != nil {
+			mapped := c.mapReadError(err)
 			select {
-			case <-ctx.Done():
-				_ = c.conn.SetReadDeadline(time.Unix(1, 0))
-			case <-stopCancel:
+			case c.readCh <- ptyReadResult{err: mapped, terminal: true}:
+			case <-c.closedCh:
 			}
-		}()
-	}
-
-	msgType, raw, err := c.conn.ReadMessage()
-	if stopCancel != nil {
-		close(stopCancel)
-		<-cancelDone
-	}
-
-	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
+			return
 		}
-		var closeErr *websocket.CloseError
-		if errors.As(err, &closeErr) {
-			c.recordClose(closeErr.Code, closeErr.Text)
-			if closeErr.Code == websocket.CloseNormalClosure || closeErr.Code == websocket.CloseGoingAway {
-				return nil, io.EOF
-			}
-			return nil, &PTYCloseError{
-				Code:   closeErr.Code,
-				Reason: closeErr.Text,
-				Cause:  closeErr,
-			}
-		}
-		if c.isClosedLocally() {
-			return nil, io.EOF
-		}
-		return nil, fmt.Errorf("opensandbox: read pty websocket frame: %w", err)
-	}
 
+		frame, decErr := decodePTYMessage(msgType, raw)
+		res := ptyReadResult{frame: frame, err: decErr}
+		select {
+		case c.readCh <- res:
+		case <-c.closedCh:
+			return
+		}
+	}
+}
+
+func (c *PTYConn) mapReadError(err error) error {
+	var closeErr *websocket.CloseError
+	if errors.As(err, &closeErr) {
+		c.recordClose(closeErr.Code, closeErr.Text)
+		if closeErr.Code == websocket.CloseNormalClosure || closeErr.Code == websocket.CloseGoingAway {
+			return io.EOF
+		}
+		return &PTYCloseError{
+			Code:   closeErr.Code,
+			Reason: closeErr.Text,
+			Cause:  closeErr,
+		}
+	}
+	if c.isClosedLocally() {
+		return io.EOF
+	}
+	return fmt.Errorf("opensandbox: read pty websocket frame: %w", err)
+}
+
+func decodePTYMessage(msgType int, raw []byte) (*PTYFrame, error) {
 	switch msgType {
 	case websocket.BinaryMessage:
 		return decodePTYBinaryFrame(raw)
@@ -550,6 +595,7 @@ func (c *PTYConn) Close() error {
 		c.stateMu.Lock()
 		c.closed = true
 		c.stateMu.Unlock()
+		close(c.closedCh)
 
 		c.writeMu.Lock()
 		_ = c.conn.SetWriteDeadline(time.Now().Add(time.Second))
@@ -560,6 +606,7 @@ func (c *PTYConn) Close() error {
 		c.writeMu.Unlock()
 
 		closeErr = c.conn.Close()
+		<-c.readerDone
 	})
 	return closeErr
 }

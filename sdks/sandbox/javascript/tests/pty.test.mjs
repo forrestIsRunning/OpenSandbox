@@ -696,3 +696,224 @@ test("PtyAdapter handles close() inside callbacks, stream errors, and mid-init a
     await new Promise((resolve) => liveSrv.close(() => resolve()));
   }
 });
+
+test("Browser 2-arg WebSocket explicitly rejects useServerProxy and header-only credentials", async () => {
+  let constructed = 0;
+  class BrowserTwoArgWebSocket {
+    constructor(url, protocols) {
+      constructed += 1;
+      this.url = url;
+      this.protocols = protocols;
+      this.readyState = 1;
+    }
+    addEventListener() {}
+    send() {}
+    close() {
+      this.readyState = 3;
+    }
+  }
+
+  let capturedThreeArgHeaders = null;
+  class CustomHeaderWebSocket {
+    constructor(url, protocols, options) {
+      this.url = url;
+      this.protocols = protocols;
+      capturedThreeArgHeaders = options?.headers ?? null;
+      this.readyState = 0;
+      this.listeners = new Map();
+      queueMicrotask(() => {
+        this.readyState = 1;
+        for (const fn of this.listeners.get("open") ?? []) fn({});
+      });
+    }
+    addEventListener(type, fn) {
+      const list = this.listeners.get(type) ?? [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+    send() {}
+    close() {
+      this.readyState = 3;
+      for (const fn of this.listeners.get("close") ?? []) fn({ code: 1000, reason: "" });
+    }
+  }
+
+  const proxyHeaders = createDataPlaneHeaders(
+    {},
+    { "X-EXECD-ACCESS-TOKEN": "execd-tok" },
+    true,
+    "tenant-secret",
+  );
+  const proxyPty = new PtyAdapter(
+    createExecdClient({ baseUrl: "http://127.0.0.1:8080/sandboxes/sbx-1/proxy/44772" }),
+    {
+      baseUrl: "http://127.0.0.1:8080/sandboxes/sbx-1/proxy/44772",
+      headers: proxyHeaders,
+      useServerProxy: true,
+    },
+  );
+
+  await assert.rejects(
+    () => proxyPty.connect("s-browser-proxy", { WebSocket: BrowserTwoArgWebSocket }),
+    (err) =>
+      err instanceof InvalidArgumentException &&
+      err.message.includes("OPEN-SANDBOX-API-KEY") &&
+      err.message.includes("useServerProxy"),
+  );
+
+  // Even without an API key header, useServerProxy: true is rejected on 2-arg browser WebSockets
+  const keylessProxyPty = new PtyAdapter(
+    createExecdClient({ baseUrl: "http://127.0.0.1:8080/sandboxes/sbx-1/proxy/44772" }),
+    {
+      baseUrl: "http://127.0.0.1:8080/sandboxes/sbx-1/proxy/44772",
+      headers: {},
+      useServerProxy: true,
+    },
+  );
+  await assert.rejects(
+    () => keylessProxyPty.connect("s-browser-proxy-no-key", { WebSocket: BrowserTwoArgWebSocket }),
+    (err) => err instanceof InvalidArgumentException && err.message.includes("useServerProxy"),
+  );
+
+  // Header-only gateway credentials (OpenSandbox-Secure-Access, OpenSandbox-Ingress-To) are also rejected on 2-arg WS
+  for (const headerName of ["OpenSandbox-Secure-Access", "OpenSandbox-Ingress-To", "Authorization"]) {
+    const gatedPty = new PtyAdapter(createExecdClient({ baseUrl: "http://127.0.0.1:44772" }), {
+      baseUrl: "http://127.0.0.1:44772",
+      headers: { [headerName]: "secret-val" },
+    });
+    await assert.rejects(
+      () => gatedPty.connect("s-gated", { WebSocket: BrowserTwoArgWebSocket }),
+      (err) => err instanceof InvalidArgumentException && err.message.includes(headerName),
+    );
+  }
+  assert.equal(constructed, 0);
+
+  // 3-arg custom WebSocket (or allowCustomHeaders: true) forwards OPEN-SANDBOX-API-KEY cleanly
+  const customConn = await proxyPty.connect("s-custom-ws", { WebSocket: CustomHeaderWebSocket });
+  assert.equal(capturedThreeArgHeaders?.["OPEN-SANDBOX-API-KEY"], "tenant-secret");
+  assert.equal(capturedThreeArgHeaders?.["X-EXECD-ACCESS-TOKEN"], "execd-tok");
+  await customConn.close();
+});
+
+test("PtyAdapter bounds unread buffer for callback-only handlers and fails stalled iterators on overflow", async () => {
+  class ControlledSocket {
+    static last = null;
+    constructor(url, protocols) {
+      this.url = url;
+      this.protocols = protocols;
+      this.readyState = 0;
+      this.listeners = new Map();
+      ControlledSocket.last = this;
+      queueMicrotask(() => {
+        if (this.readyState === 0) {
+          this.readyState = 1;
+          this.emit("open", {});
+        }
+      });
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type).add(fn);
+    }
+    removeEventListener(type, fn) {
+      this.listeners.get(type)?.delete(fn);
+    }
+    emit(type, ev) {
+      for (const fn of [...(this.listeners.get(type) ?? [])]) {
+        fn(ev);
+      }
+    }
+    send() {}
+    close(code = 1000, reason = "") {
+      if (this.readyState === 3) return;
+      this.readyState = 3;
+      this.emit("close", { code, reason });
+    }
+  }
+
+  const pty = new PtyAdapter(createExecdClient({ baseUrl: "http://127.0.0.1:44772" }), {
+    baseUrl: "http://127.0.0.1:44772",
+  });
+
+  await assert.rejects(
+    () => pty.connect("s-invalid-cap", { WebSocket: ControlledSocket, maxBufferedFrames: 0 }),
+    (err) => err instanceof InvalidArgumentException,
+  );
+  await assert.rejects(
+    () => pty.connect("s-invalid-bytes", { WebSocket: ControlledSocket, maxBufferedBytes: -1 }),
+    (err) => err instanceof InvalidArgumentException,
+  );
+
+  // 1. Callback-only consumer without bufferEvents: false caps retained unread frames without failing stream
+  let callbackDelivered = 0;
+  const connBoundedCb = await pty.connect("s-cb-bounded", {
+    WebSocket: ControlledSocket,
+    maxBufferedFrames: 8,
+    handlers: {
+      onStdout: () => {
+        callbackDelivered += 1;
+      },
+    },
+  });
+  const sock1 = ControlledSocket.last;
+  for (let i = 0; i < 200; i += 1) {
+    const payload = Buffer.concat([Buffer.from([0x01]), Buffer.from(`line-${i}\n`, "utf8")]);
+    sock1.emit("message", { data: new Uint8Array(payload) });
+  }
+  sock1.close(1000, "done");
+  await connBoundedCb.closed;
+  assert.equal(callbackDelivered, 200);
+
+  // Only the most recent 8 frames remain in the pre-attach ring buffer
+  const tailEvents = [];
+  for await (const ev of connBoundedCb) {
+    tailEvents.push(ev.text);
+  }
+  assert.equal(tailEvents.length, 8);
+  assert.equal(tailEvents[0], "line-192\n");
+  assert.equal(tailEvents[7], "line-199\n");
+
+  // 2. Explicit callback-only mode (bufferEvents: false) retains 0 queued frames
+  let explicitCbCount = 0;
+  const connNoBuffer = await pty.connect("s-cb-nobuf", {
+    WebSocket: ControlledSocket,
+    bufferEvents: false,
+    handlers: {
+      onStdout: () => {
+        explicitCbCount += 1;
+      },
+    },
+  });
+  const sock2 = ControlledSocket.last;
+  for (let i = 0; i < 50; i += 1) {
+    sock2.emit("message", { data: new Uint8Array([0x01, 0x78]) });
+  }
+  sock2.close(1000, "done");
+  await connNoBuffer.closed;
+  assert.equal(explicitCbCount, 50);
+  const drainedNoBuffer = [];
+  for await (const ev of connNoBuffer) {
+    drainedNoBuffer.push(ev);
+  }
+  assert.equal(drainedNoBuffer.length, 0);
+
+  // 3. Iterator-only (no handlers) overflow fails the stream cleanly and closes the WebSocket
+  const connOverflow = await pty.connect("s-iter-overflow", {
+    WebSocket: ControlledSocket,
+    maxBufferedBytes: 32,
+  });
+  const sock3 = ControlledSocket.last;
+  const chunk20 = new Uint8Array(21);
+  chunk20[0] = 0x01;
+  chunk20.fill(0x61, 1);
+  sock3.emit("message", { data: chunk20 });
+  sock3.emit("message", { data: chunk20 }); // 40 bytes > 32-byte cap
+  await connOverflow.closed;
+  assert.equal(sock3.readyState, 3);
+
+  const iter3 = connOverflow[Symbol.asyncIterator]();
+  await assert.rejects(
+    () => iter3.next(),
+    (err) => err instanceof SandboxInternalException && err.message.includes("receive buffer exceeded limit"),
+  );
+});

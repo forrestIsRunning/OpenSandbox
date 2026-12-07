@@ -40,6 +40,12 @@ const val PTY_FRAME_STDERR: Byte = 0x02
 /** Binary WebSocket frame prefix for 8-byte big-endian signed int64 offset + replay payload. */
 const val PTY_FRAME_REPLAY: Byte = 0x03
 
+/** Default maximum number of unread decoded frames buffered by a [com.alibaba.opensandbox.sandbox.domain.services.PtyConnection]. */
+const val DEFAULT_PTY_MAX_BUFFERED_FRAMES: Int = 1024
+
+/** Default maximum unread payload bytes buffered by a [com.alibaba.opensandbox.sandbox.domain.services.PtyConnection] (16 MiB). */
+const val DEFAULT_PTY_MAX_BUFFERED_BYTES: Long = 16L * 1024L * 1024L
+
 /**
  * Request parameters for creating an interactive PTY or pipe shell session (`POST /pty`).
  *
@@ -132,6 +138,8 @@ class PtyConnectOptions private constructor(
     val takeover: Boolean,
     val mode: PtySessionRole,
     val handshakeTimeout: Duration?,
+    val maxBufferedFrames: Int,
+    val maxBufferedBytes: Long,
 ) {
     companion object {
         @JvmStatic
@@ -147,6 +155,8 @@ class PtyConnectOptions private constructor(
         private var takeover: Boolean = false
         private var mode: PtySessionRole = PtySessionRole.HOLDER
         private var handshakeTimeout: Duration? = null
+        private var maxBufferedFrames: Int = DEFAULT_PTY_MAX_BUFFERED_FRAMES
+        private var maxBufferedBytes: Long = DEFAULT_PTY_MAX_BUFFERED_BYTES
 
         fun pty(pty: Boolean): Builder {
             this.pty = pty
@@ -179,6 +189,22 @@ class PtyConnectOptions private constructor(
             return this
         }
 
+        fun maxBufferedFrames(maxBufferedFrames: Int): Builder {
+            if (maxBufferedFrames <= 0) {
+                throw InvalidArgumentException("maxBufferedFrames must be > 0, got $maxBufferedFrames")
+            }
+            this.maxBufferedFrames = maxBufferedFrames
+            return this
+        }
+
+        fun maxBufferedBytes(maxBufferedBytes: Long): Builder {
+            if (maxBufferedBytes <= 0L) {
+                throw InvalidArgumentException("maxBufferedBytes must be > 0, got $maxBufferedBytes")
+            }
+            this.maxBufferedBytes = maxBufferedBytes
+            return this
+        }
+
         fun build(): PtyConnectOptions =
             PtyConnectOptions(
                 pty = pty,
@@ -186,6 +212,8 @@ class PtyConnectOptions private constructor(
                 takeover = takeover,
                 mode = mode,
                 handshakeTimeout = handshakeTimeout,
+                maxBufferedFrames = maxBufferedFrames,
+                maxBufferedBytes = maxBufferedBytes,
             )
     }
 }
@@ -208,6 +236,9 @@ sealed class PtyFrame {
         val offset: Long? = null,
     ) : PtyFrame() {
         private val rawBytes: ByteArray = data.copyOf()
+
+        internal val byteSize: Int
+            get() = rawBytes.size
 
         val data: ByteArray
             get() = rawBytes.copyOf()

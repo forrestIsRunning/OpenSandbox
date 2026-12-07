@@ -155,7 +155,7 @@ public class PtyAdapterTests
             headers,
             NullLogger.Instance);
 
-        var pty = new PtyAdapter(
+        using var pty = new PtyAdapter(
             wrapper,
             "https://proxy.example.com/sandboxes/sbx-1/proxy/44772",
             headers,
@@ -413,7 +413,7 @@ public class PtyAdapterTests
             var proxyHeaders = DefaultAdapterFactory.BuildDataPlaneHeaders(
                 proxyConfig,
                 new Dictionary<string, string> { ["X-EXECD-ACCESS-TOKEN"] = "execd-tok-proxy" });
-            var proxyPty = new PtyAdapter(
+            using var proxyPty = new PtyAdapter(
                 new HttpClientWrapper(dummyHttp, baseUrl, proxyHeaders, NullLogger.Instance),
                 baseUrl,
                 proxyHeaders,
@@ -489,7 +489,7 @@ public class PtyAdapterTests
                     ["X-EXECD-ACCESS-TOKEN"] = "execd-tok-direct",
                     ["OPEN-SANDBOX-API-KEY"] = "endpoint-should-be-stripped"
                 });
-            var directPty = new PtyAdapter(
+            using var directPty = new PtyAdapter(
                 new HttpClientWrapper(dummyHttp, baseUrl, directHeaders, NullLogger.Instance),
                 baseUrl,
                 directHeaders,
@@ -595,6 +595,163 @@ public class PtyAdapterTests
             .WithMessage("*ExecdStack.Pty*");
     }
 
+    [Fact]
+    public async Task SandboxDispose_AndConnectFailure_DisposeDedicatedPtyWebSocketTransport()
+    {
+        // 1. Sandbox.DisposeAsync disposes both PtyAdapter and HttpClientProvider's dedicated WebSocket transport
+        var transportFactory = new TransportTrackingAdapterFactory();
+        var sbx = await Sandbox.ConnectAsync(new SandboxConnectOptions
+        {
+            SandboxId = "sbx-dispose-pty",
+            ConnectionConfig = new ConnectionConfig(new ConnectionConfigOptions { Domain = "http://127.0.0.1:8080" }),
+            AdapterFactory = transportFactory,
+            SkipHealthCheck = true
+        });
+
+        // Materialize the provider-managed WebSocket invoker and verify disposal on Sandbox.DisposeAsync
+        _ = transportFactory.CapturedProvider!.GetOrCreateWebSocketInvoker();
+        transportFactory.CreatedTransportHandler.Should().NotBeNull();
+        transportFactory.CreatedTransportHandler!.Disposed.Should().BeFalse();
+
+        await sbx.DisposeAsync();
+
+        transportFactory.CreatedTransportHandler.Disposed.Should().BeTrue();
+        var afterDisposeConnect = () => sbx.Pty.ConnectAsync("s1");
+        await afterDisposeConnect.Should().ThrowAsync<ObjectDisposedException>();
+        var afterDisposeCreate = () => sbx.Pty.CreateAsync();
+        await afterDisposeCreate.Should().ThrowAsync<ObjectDisposedException>();
+
+        // 2. Sandbox.ConnectAsync failure after CreateExecdStack disposes Pty and provider-managed WebSocket transport
+        var failFactory = new TransportTrackingAdapterFactory(wrapWithDisposableSpy: true);
+        var failedConnect = () => Sandbox.ConnectAsync(new SandboxConnectOptions
+        {
+            SandboxId = "sbx-fail-pty",
+            ConnectionConfig = new ConnectionConfig(new ConnectionConfigOptions { Domain = "http://127.0.0.1:8080" }),
+            AdapterFactory = failFactory,
+            SkipHealthCheck = false,
+            ReadyTimeoutSeconds = 1,
+            HealthCheckPollingInterval = 10,
+            HealthCheck = _ => throw new InvalidOperationException("boom")
+        });
+        await failedConnect.Should().ThrowAsync<SandboxException>();
+        failFactory.DisposableSpy!.Disposed.Should().BeTrue();
+        failFactory.CreatedTransportHandler.Should().NotBeNull();
+        failFactory.CreatedTransportHandler!.Disposed.Should().BeTrue();
+
+        // 3. Standalone PtyAdapter owns and disposes its fallback WebSocket invoker
+        using var dummyHttp = new HttpClient();
+        var standalonePty = new PtyAdapter(
+            new HttpClientWrapper(dummyHttp, "http://127.0.0.1:44772", new Dictionary<string, string>(), NullLogger.Instance),
+            "http://127.0.0.1:44772",
+            new Dictionary<string, string>(),
+            Constants.DefaultUserAgent,
+            TimeSpan.FromSeconds(1));
+        standalonePty.Dispose();
+        var standaloneAct = () => standalonePty.ConnectAsync("s1");
+        await standaloneAct.Should().ThrowAsync<ObjectDisposedException>();
+    }
+
+    private sealed class TrackingTransportHandler : HttpMessageHandler
+    {
+        public bool Disposed { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest));
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                Disposed = true;
+            }
+
+            base.Dispose(disposing);
+        }
+    }
+
+    private sealed class DisposablePtySpy : IExecdPty, IDisposable
+    {
+        private readonly IExecdPty _inner;
+        public bool Disposed { get; private set; }
+
+        public DisposablePtySpy(IExecdPty inner)
+        {
+            _inner = inner;
+        }
+
+        public void Dispose()
+        {
+            Disposed = true;
+            (_inner as IDisposable)?.Dispose();
+        }
+
+        public Task<PtySession> CreateAsync(CreatePtySessionOptions? options = null, CancellationToken cancellationToken = default) =>
+            _inner.CreateAsync(options, cancellationToken);
+
+        public Task<PtySessionStatus> GetStatusAsync(string sessionId, CancellationToken cancellationToken = default) =>
+            _inner.GetStatusAsync(sessionId, cancellationToken);
+
+        public Task DeleteAsync(string sessionId, CancellationToken cancellationToken = default) =>
+            _inner.DeleteAsync(sessionId, cancellationToken);
+
+        public Task<PtyConnection> ConnectAsync(string sessionId, PtyConnectOptions? options = null, CancellationToken cancellationToken = default) =>
+            _inner.ConnectAsync(sessionId, options, cancellationToken);
+    }
+
+    private sealed class TransportTrackingAdapterFactory : IAdapterFactory
+    {
+        private readonly IAdapterFactory _defaultFactory = DefaultAdapterFactory.Create();
+        private readonly bool _wrapWithDisposableSpy;
+
+        public HttpClientProvider? CapturedProvider { get; private set; }
+        public TrackingTransportHandler? CreatedTransportHandler { get; private set; }
+        public DisposablePtySpy? DisposableSpy { get; private set; }
+
+        public TransportTrackingAdapterFactory(bool wrapWithDisposableSpy = false)
+        {
+            _wrapWithDisposableSpy = wrapWithDisposableSpy;
+        }
+
+        public LifecycleStack CreateLifecycleStack(CreateLifecycleStackOptions options) =>
+            new() { Sandboxes = new MinimalCustomAdapterFactory.FakeSandboxes() };
+
+        public ExecdStack CreateExecdStack(CreateExecdStackOptions options)
+        {
+            CapturedProvider = options.HttpClientProvider;
+            options.HttpClientProvider.WebSocketInnerHandlerFactory = () =>
+            {
+                CreatedTransportHandler = new TrackingTransportHandler();
+                return CreatedTransportHandler;
+            };
+
+            var stack = _defaultFactory.CreateExecdStack(options);
+            if (!_wrapWithDisposableSpy)
+            {
+                return stack;
+            }
+
+            _ = options.HttpClientProvider.GetOrCreateWebSocketInvoker();
+            DisposableSpy = new DisposablePtySpy(stack.Pty!);
+            return new ExecdStack
+            {
+                Commands = stack.Commands,
+                Files = stack.Files,
+                Health = stack.Health,
+                Metrics = stack.Metrics,
+                Isolation = stack.Isolation,
+                Pty = DisposableSpy
+            };
+        }
+
+        public EgressStack CreateEgressStack(CreateEgressStackOptions options) =>
+            _defaultFactory.CreateEgressStack(options);
+
+        public NetworkPolicyStack CreateNetworkPolicyStack(CreateNetworkPolicyStackOptions options) =>
+            _defaultFactory.CreateNetworkPolicyStack(options);
+    }
+
     private sealed class MinimalCustomAdapterFactory : IAdapterFactory
     {
         public LifecycleStack CreateLifecycleStack(CreateLifecycleStackOptions options) =>
@@ -617,7 +774,7 @@ public class PtyAdapterTests
         public NetworkPolicyStack CreateNetworkPolicyStack(CreateNetworkPolicyStackOptions options) =>
             new() { Egress = null! };
 
-        private sealed class FakeSandboxes : ISandboxes
+        internal sealed class FakeSandboxes : ISandboxes
         {
             public Task<Endpoint> GetSandboxEndpointAsync(
                 string sandboxId,

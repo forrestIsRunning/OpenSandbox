@@ -146,4 +146,23 @@ export interface PtyConnectOptions {
    * Optional event callbacks invoked in stream order alongside `AsyncIterable<PtyEvent>` iteration.
    */
   handlers?: PtyEventHandlers;
+  /**
+   * Controls whether incoming frames are queued for `AsyncIterable<PtyEvent>` consumption (`true` by default).
+   * Set to `false` for callback-only streaming (`handlers`) so frames are never retained after callback dispatch.
+   * When omitted and `handlers` are supplied without an active async iterator, only a bounded window of recent
+   * unread frames is retained before evicting the oldest entries.
+   */
+  bufferEvents?: boolean;
+  /**
+   * Maximum number of unread frames buffered for `AsyncIterable<PtyEvent>` consumption before failing an
+   * active/iterator-only stream (or evicting the oldest unread frame when `handlers` are used without an active
+   * iterator). Defaults to `4096` (and `256` before an iterator attaches when `handlers` are provided).
+   */
+  maxBufferedFrames?: number;
+  /**
+   * Maximum unread payload bytes buffered for `AsyncIterable<PtyEvent>` consumption before failing an
+   * active/iterator-only stream (or evicting the oldest unread frame when `handlers` are used without an active
+   * iterator). Defaults to `16 MiB` (and `1 MiB` before an iterator attaches when `handlers` are provided).
+   */
+  maxBufferedBytes?: number;
 }

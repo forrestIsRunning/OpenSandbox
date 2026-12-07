@@ -43,6 +43,18 @@ const BIN_STDERR = 0x02;
 const BIN_REPLAY = 0x03;
 
 const EXECD_ACCESS_TOKEN_HEADER = "X-EXECD-ACCESS-TOKEN";
+const BROWSER_UNSUPPORTED_UPGRADE_HEADERS = [
+  "OPEN-SANDBOX-API-KEY",
+  "OpenSandbox-Secure-Access",
+  "OpenSandbox-Ingress-To",
+  "Authorization",
+] as const;
+
+const DEFAULT_MAX_BUFFERED_FRAMES = 4096;
+const DEFAULT_MAX_BUFFERED_BYTES = 16 * 1024 * 1024;
+const DEFAULT_CALLBACK_PREATTACH_FRAMES = 256;
+const DEFAULT_CALLBACK_PREATTACH_BYTES = 1 * 1024 * 1024;
+
 const WS_OPEN = 1;
 const WS_CLOSING = 2;
 const WS_CLOSED = 3;
@@ -133,6 +145,22 @@ export function buildPtyWebSocketUrl(
   ) {
     throw new InvalidArgumentException({
       message: "connectTimeoutSeconds must be a positive finite number",
+    });
+  }
+  if (
+    opts?.maxBufferedFrames !== undefined &&
+    (!Number.isSafeInteger(opts.maxBufferedFrames) || opts.maxBufferedFrames <= 0)
+  ) {
+    throw new InvalidArgumentException({
+      message: "maxBufferedFrames must be a positive safe integer",
+    });
+  }
+  if (
+    opts?.maxBufferedBytes !== undefined &&
+    (!Number.isSafeInteger(opts.maxBufferedBytes) || opts.maxBufferedBytes <= 0)
+  ) {
+    throw new InvalidArgumentException({
+      message: "maxBufferedBytes must be a positive safe integer",
     });
   }
 
@@ -313,12 +341,50 @@ async function dispatchPtyHandlers(
   }
 }
 
+function estimatePtyEventBytes(event: PtyEvent): number {
+  if (event.type === "stdout" || event.type === "stderr" || event.type === "replay") {
+    return event.data.byteLength;
+  }
+  return 64;
+}
+
+function hasAnyPtyHandler(handlers: PtyEventHandlers | undefined): boolean {
+  return (
+    handlers !== undefined &&
+    (handlers.onConnected !== undefined ||
+      handlers.onStdout !== undefined ||
+      handlers.onStderr !== undefined ||
+      handlers.onReplay !== undefined ||
+      handlers.onExit !== undefined ||
+      handlers.onError !== undefined ||
+      handlers.onPong !== undefined ||
+      handlers.onClose !== undefined)
+  );
+}
+
+interface PtyConnectionBufferOptions {
+  hasHandlers: boolean;
+  bufferEvents: boolean;
+  maxBufferedFrames?: number;
+  maxBufferedBytes?: number;
+}
+
 class PtyConnectionImpl implements PtyConnection {
-  private readonly queue: PtyEvent[] = [];
+  private queue: (PtyEvent | undefined)[] = [];
+  private queueHead = 0;
+  private bufferedBytes = 0;
   private readonly waiters: {
     resolve: (result: IteratorResult<PtyEvent>) => void;
     reject: (err: unknown) => void;
   }[] = [];
+
+  private readonly hasHandlers: boolean;
+  private readonly bufferEvents: boolean;
+  private readonly customMaxFrames: number | undefined;
+  private readonly customMaxBytes: number | undefined;
+  private readonly maxBufferedFrames: number;
+  private readonly maxBufferedBytes: number;
+  private iteratorActive = false;
 
   private streamDone = false;
   private streamError: SandboxException | undefined;
@@ -332,13 +398,56 @@ class PtyConnectionImpl implements PtyConnection {
   private readonly socketClosed: Promise<PtyCloseInfo>;
   readonly closed: Promise<PtyCloseInfo>;
 
-  constructor(private readonly ws: PtyWebSocketLike) {
+  constructor(
+    private readonly ws: PtyWebSocketLike,
+    bufOpts: PtyConnectionBufferOptions,
+  ) {
+    this.hasHandlers = bufOpts.hasHandlers;
+    this.bufferEvents = bufOpts.bufferEvents;
+    this.customMaxFrames = bufOpts.maxBufferedFrames;
+    this.customMaxBytes = bufOpts.maxBufferedBytes;
+    this.maxBufferedFrames = bufOpts.maxBufferedFrames ?? DEFAULT_MAX_BUFFERED_FRAMES;
+    this.maxBufferedBytes = bufOpts.maxBufferedBytes ?? DEFAULT_MAX_BUFFERED_BYTES;
     this.socketClosed = new Promise<PtyCloseInfo>((resolve) => {
       this.resolveSocketClosed = resolve;
     });
     this.closed = new Promise<PtyCloseInfo>((resolve) => {
       this.resolveClosed = resolve;
     });
+  }
+
+  private queuedCount(): number {
+    return this.queue.length - this.queueHead;
+  }
+
+  private enqueueRaw(event: PtyEvent): void {
+    this.queue.push(event);
+    this.bufferedBytes += estimatePtyEventBytes(event);
+  }
+
+  private dequeueRaw(): PtyEvent | undefined {
+    if (this.queueHead >= this.queue.length) {
+      return undefined;
+    }
+    const event = this.queue[this.queueHead]!;
+    this.queue[this.queueHead] = undefined;
+    this.queueHead += 1;
+    this.bufferedBytes -= estimatePtyEventBytes(event);
+    if (this.queueHead >= this.queue.length) {
+      this.queue = [];
+      this.queueHead = 0;
+      this.bufferedBytes = 0;
+    } else if (this.queueHead >= 256 && this.queueHead * 2 >= this.queue.length) {
+      this.queue = this.queue.slice(this.queueHead);
+      this.queueHead = 0;
+    }
+    return event;
+  }
+
+  private clearQueue(): void {
+    this.queue = [];
+    this.queueHead = 0;
+    this.bufferedBytes = 0;
   }
 
   get closeCode(): number | undefined {
@@ -366,14 +475,43 @@ class PtyConnectionImpl implements PtyConnection {
     }
   }
 
-  pushEvent(event: PtyEvent): void {
-    if (this.streamDone) return;
+  pushEvent(event: PtyEvent): boolean {
+    if (this.streamDone) return true;
     const waiter = this.waiters.shift();
     if (waiter) {
       waiter.resolve({ value: event, done: false });
-      return;
+      return true;
     }
-    this.queue.push(event);
+    if (!this.bufferEvents) {
+      return true;
+    }
+
+    if (this.hasHandlers && !this.iteratorActive) {
+      const frameCap = this.customMaxFrames ?? Math.min(this.maxBufferedFrames, DEFAULT_CALLBACK_PREATTACH_FRAMES);
+      const byteCap = this.customMaxBytes ?? Math.min(this.maxBufferedBytes, DEFAULT_CALLBACK_PREATTACH_BYTES);
+      this.enqueueRaw(event);
+      while (this.queuedCount() > frameCap || (this.queuedCount() > 0 && this.bufferedBytes > byteCap)) {
+        this.dequeueRaw();
+      }
+      return true;
+    }
+
+    const nextCount = this.queuedCount() + 1;
+    const nextBytes = this.bufferedBytes + estimatePtyEventBytes(event);
+    if (nextCount > this.maxBufferedFrames || nextBytes > this.maxBufferedBytes) {
+      this.clearQueue();
+      this.failStream(
+        new SandboxInternalException({
+          message:
+            `PTY WebSocket receive buffer exceeded limit (${this.maxBufferedFrames} frames / ${this.maxBufferedBytes} bytes); ` +
+            "consume the async iterator faster or set bufferEvents: false for callback-only streaming",
+        }),
+      );
+      return false;
+    }
+
+    this.enqueueRaw(event);
+    return true;
   }
 
   recordSocketClosed(code: number, reason: string): PtyCloseInfo {
@@ -491,10 +629,11 @@ class PtyConnectionImpl implements PtyConnection {
   }
 
   [Symbol.asyncIterator](): AsyncIterator<PtyEvent> {
+    this.iteratorActive = true;
     return {
       next: (): Promise<IteratorResult<PtyEvent>> => {
-        if (this.queue.length > 0) {
-          return Promise.resolve({ value: this.queue.shift()!, done: false });
+        if (this.queuedCount() > 0) {
+          return Promise.resolve({ value: this.dequeueRaw()!, done: false });
         }
         if (this.streamError) {
           const err = this.streamError;
@@ -509,6 +648,8 @@ class PtyConnectionImpl implements PtyConnection {
         });
       },
       return: async (): Promise<IteratorResult<PtyEvent>> => {
+        this.iteratorActive = false;
+        this.clearQueue();
         await this.close();
         return { value: undefined as unknown as PtyEvent, done: true };
       },
@@ -520,6 +661,7 @@ export interface PtyAdapterOptions {
   baseUrl: string;
   headers?: Record<string, string>;
   requestTimeoutSeconds?: number;
+  useServerProxy?: boolean;
 }
 
 export class PtyAdapter implements ExecdPty {
@@ -631,7 +773,12 @@ export class PtyAdapter implements ExecdPty {
       // Custom transports without mutable binaryType ignore this assignment.
     }
 
-    const connection = new PtyConnectionImpl(ws);
+    const connection = new PtyConnectionImpl(ws, {
+      hasHandlers: hasAnyPtyHandler(opts?.handlers),
+      bufferEvents: opts?.bufferEvents ?? true,
+      maxBufferedFrames: opts?.maxBufferedFrames,
+      maxBufferedBytes: opts?.maxBufferedBytes,
+    });
     let processingChain = Promise.resolve();
 
     const enqueueTask = (fn: () => Promise<void>): void => {
@@ -754,7 +901,18 @@ export class PtyAdapter implements ExecdPty {
           await connection.runInCallback(async () => {
             await dispatchPtyHandlers(decoded, opts?.handlers);
           });
-          connection.pushEvent(decoded);
+          const accepted = connection.pushEvent(decoded);
+          if (!accepted && ws.readyState !== WS_CLOSED && ws.readyState !== WS_CLOSING) {
+            try {
+              ws.close(1000, "Receive buffer overflow");
+            } catch {
+              try {
+                ws.close();
+              } catch {
+                // Ignore close failure on broken transport.
+              }
+            }
+          }
         });
       });
 
@@ -871,6 +1029,23 @@ export class PtyAdapter implements ExecdPty {
   }
 
   private buildBrowserProtocols(headers: Record<string, string>): string[] {
+    for (const headerName of BROWSER_UNSUPPORTED_UPGRADE_HEADERS) {
+      const value = findHeaderIgnoreCase(headers, headerName);
+      if (value !== undefined && value.length > 0) {
+        throw new InvalidArgumentException({
+          message:
+            `Browser WebSocket transport cannot send HTTP upgrade header '${headerName}'` +
+            (this.opts.useServerProxy ? " required when useServerProxy is enabled" : "") +
+            "; connect directly or via domain-routed ingress with X-EXECD-ACCESS-TOKEN, or run on Node.js / provide opts.WebSocket with allowCustomHeaders: true",
+        });
+      }
+    }
+    if (this.opts.useServerProxy) {
+      throw new InvalidArgumentException({
+        message:
+          "Browser WebSocket transport does not support useServerProxy because standard browser WebSockets cannot carry server-proxy authentication headers; connect directly or via domain-routed ingress with X-EXECD-ACCESS-TOKEN, or run on Node.js / provide opts.WebSocket with allowCustomHeaders: true",
+      });
+    }
     const token = findHeaderIgnoreCase(headers, EXECD_ACCESS_TOKEN_HEADER);
     if (token !== undefined && token.length > 0) {
       return [PTY_WEBSOCKET_PROTOCOL, encodeBrowserAccessTokenSubprotocol(token)];

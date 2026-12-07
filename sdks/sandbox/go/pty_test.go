@@ -403,10 +403,22 @@ func TestPTYErrorFrameCancelAndValidation(t *testing.T) {
 			"code":  "READ_ONLY",
 			"error": "viewer connections are read-only",
 		})
-		// Block until client cancels and closes.
+		// Echo ping/stdin even after quiet-poll read timeouts so callers can verify the
+		// underlying socket remains healthy after a canceled ReadFrame.
 		for {
-			if _, _, readErr := ws.ReadMessage(); readErr != nil {
+			mt, data, readErr := ws.ReadMessage()
+			if readErr != nil {
 				return
+			}
+			if mt == websocket.TextMessage {
+				var ctrl map[string]any
+				_ = json.Unmarshal(data, &ctrl)
+				if ctrl["type"] == "ping" {
+					_ = ws.WriteJSON(map[string]any{"type": "pong", "timestamp": 1700000042})
+				}
+			} else if mt == websocket.BinaryMessage && len(data) > 0 && data[0] == 0x00 {
+				out := append([]byte{0x01}, data[1:]...)
+				_ = ws.WriteMessage(websocket.BinaryMessage, out)
 			}
 		}
 	}))
@@ -439,6 +451,8 @@ func TestPTYErrorFrameCancelAndValidation(t *testing.T) {
 	defer conn.Close()
 
 	require.True(t, errors.As(conn.Resize(context.Background(), 0, 24), &invErr), "expected InvalidArgumentError on cols=0")
+	require.True(t, errors.As(conn.Resize(context.Background(), 65536, 24), &invErr), "expected InvalidArgumentError on cols>65535")
+	require.True(t, errors.As(conn.Resize(context.Background(), 80, 65536), &invErr), "expected InvalidArgumentError on rows>65535")
 	require.True(t, errors.As(conn.SendSignal(context.Background(), " "), &invErr), "expected InvalidArgumentError on blank signal")
 
 	errFrame, err := conn.ReadFrame(context.Background())
@@ -447,8 +461,34 @@ func TestPTYErrorFrameCancelAndValidation(t *testing.T) {
 	require.Equal(t, "READ_ONLY", errFrame.Code)
 	require.Equal(t, "viewer connections are read-only", errFrame.Error)
 
-	readCtx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
-	defer cancel()
-	_, err = conn.ReadFrame(readCtx)
-	require.True(t, errors.Is(err, context.DeadlineExceeded), "expected DeadlineExceeded on ReadFrame cancel")
+	// Polling a quiet PTY with short deadlines or explicit cancellation must NOT poison the socket.
+	for attempt := 0; attempt < 2; attempt++ {
+		readCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		_, err = conn.ReadFrame(readCtx)
+		cancel()
+		require.True(t, errors.Is(err, context.DeadlineExceeded), "expected DeadlineExceeded on quiet ReadFrame poll")
+	}
+
+	cancelCtx, cancelNow := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		cancelNow()
+	}()
+	_, err = conn.ReadFrame(cancelCtx)
+	require.True(t, errors.Is(err, context.Canceled), "expected Canceled on canceled ReadFrame")
+
+	// Subsequent Ping and Stdin->Stdout round-trips succeed cleanly on the same connection.
+	followupCtx, followupCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer followupCancel()
+	require.NoErrorf(t, conn.Ping(followupCtx), "Ping after canceled ReadFrame")
+	pongFrame, err := conn.ReadFrame(followupCtx)
+	require.NoErrorf(t, err, "ReadFrame pong after canceled ReadFrame")
+	require.Equal(t, PTYFramePong, pongFrame.Type)
+	require.Equal(t, int64(1700000042), pongFrame.Timestamp)
+
+	require.NoErrorf(t, conn.SendStdinString(followupCtx, "still-alive\n"), "SendStdinString after canceled ReadFrame")
+	stdoutFrame, err := conn.ReadFrame(followupCtx)
+	require.NoErrorf(t, err, "ReadFrame stdout after canceled ReadFrame")
+	require.Equal(t, PTYFrameStdout, stdoutFrame.Type)
+	require.Equal(t, "still-alive\n", string(stdoutFrame.Data))
 }

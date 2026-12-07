@@ -36,7 +36,7 @@ namespace OpenSandbox.Adapters;
 /// <summary>
 /// Adapter implementing <see cref="IExecdPty"/> over execd REST and WebSocket endpoints.
 /// </summary>
-internal sealed class PtyAdapter : IExecdPty
+internal sealed class PtyAdapter : IExecdPty, IDisposable
 {
     private const int MaxWebSocketRedirects = 20;
 
@@ -54,12 +54,15 @@ internal sealed class PtyAdapter : IExecdPty
 #endif
 
     private readonly HttpClientWrapper _clientWrapper;
-    private readonly HttpMessageInvoker _wsInvoker;
+    private readonly Func<HttpMessageInvoker>? _wsInvokerProvider;
+    private readonly object _wsInvokerLock = new();
+    private HttpMessageInvoker? _ownedWsInvoker;
     private readonly string _baseUrl;
     private readonly IReadOnlyDictionary<string, string> _headers;
     private readonly string _userAgent;
     private readonly TimeSpan _defaultConnectTimeout;
     private readonly ILogger _logger;
+    private int _disposed;
 
     public PtyAdapter(
         HttpClientWrapper clientWrapper,
@@ -67,7 +70,8 @@ internal sealed class PtyAdapter : IExecdPty
         IReadOnlyDictionary<string, string> headers,
         string userAgent,
         TimeSpan defaultConnectTimeout,
-        ILogger? logger = null)
+        ILogger? logger = null,
+        Func<HttpMessageInvoker>? wsInvokerProvider = null)
     {
         _clientWrapper = clientWrapper ?? throw new ArgumentNullException(nameof(clientWrapper));
         _baseUrl = baseUrl?.TrimEnd('/') ?? throw new ArgumentNullException(nameof(baseUrl));
@@ -75,21 +79,72 @@ internal sealed class PtyAdapter : IExecdPty
         _userAgent = string.IsNullOrWhiteSpace(userAgent) ? Constants.DefaultUserAgent : userAgent;
         _defaultConnectTimeout = defaultConnectTimeout;
         _logger = logger ?? NullLogger.Instance;
+        _wsInvokerProvider = wsInvokerProvider;
+    }
+
+    internal static HttpMessageInvoker CreateWebSocketInvoker(HttpMessageHandler? innerHandler = null)
+    {
+        var transport = innerHandler ?? CreateDefaultWebSocketTransportHandler();
+        return new HttpMessageInvoker(
+            new WebSocketProtectedRedirectHandler(transport),
+            disposeHandler: true);
+    }
+
+    private static HttpMessageHandler CreateDefaultWebSocketTransportHandler()
+    {
 #if NET7_0_OR_GREATER
-        _wsInvoker = new HttpMessageInvoker(
-            new WebSocketProtectedRedirectHandler(new SocketsHttpHandler { AllowAutoRedirect = false }),
-            disposeHandler: true);
+        return new SocketsHttpHandler { AllowAutoRedirect = false };
 #else
-        _wsInvoker = new HttpMessageInvoker(
-            new WebSocketProtectedRedirectHandler(new HttpClientHandler { AllowAutoRedirect = false }),
-            disposeHandler: true);
+        return new HttpClientHandler { AllowAutoRedirect = false };
 #endif
+    }
+
+    private HttpMessageInvoker GetOrCreateWsInvoker()
+    {
+        ThrowIfDisposed();
+        if (_wsInvokerProvider is not null)
+        {
+            return _wsInvokerProvider();
+        }
+
+        lock (_wsInvokerLock)
+        {
+            ThrowIfDisposed();
+            _ownedWsInvoker ??= CreateWebSocketInvoker();
+            return _ownedWsInvoker;
+        }
+    }
+
+    private void ThrowIfDisposed()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            throw new ObjectDisposedException(nameof(PtyAdapter));
+        }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        HttpMessageInvoker? owned;
+        lock (_wsInvokerLock)
+        {
+            owned = _ownedWsInvoker;
+            _ownedWsInvoker = null;
+        }
+
+        owned?.Dispose();
     }
 
     public Task<PtySession> CreateAsync(
         CreatePtySessionOptions? options = null,
         CancellationToken cancellationToken = default)
     {
+        ThrowIfDisposed();
         var body = options ?? new CreatePtySessionOptions();
         return _clientWrapper.PostAsync<PtySession>("/pty", body, cancellationToken);
     }
@@ -98,6 +153,7 @@ internal sealed class PtyAdapter : IExecdPty
         string sessionId,
         CancellationToken cancellationToken = default)
     {
+        ThrowIfDisposed();
         ValidateSessionId(sessionId);
         return _clientWrapper.GetAsync<PtySessionStatus>(
             $"/pty/{Uri.EscapeDataString(sessionId)}",
@@ -108,6 +164,7 @@ internal sealed class PtyAdapter : IExecdPty
         string sessionId,
         CancellationToken cancellationToken = default)
     {
+        ThrowIfDisposed();
         ValidateSessionId(sessionId);
         return _clientWrapper.DeleteAsync(
             $"/pty/{Uri.EscapeDataString(sessionId)}",
@@ -119,6 +176,7 @@ internal sealed class PtyAdapter : IExecdPty
         PtyConnectOptions? options = null,
         CancellationToken cancellationToken = default)
     {
+        ThrowIfDisposed();
         var wsUri = BuildWebSocketUri(_baseUrl, sessionId, options);
         var timeout = options?.ConnectTimeout ?? _defaultConnectTimeout;
         CancellationTokenSource? timeoutCts = null;
@@ -148,7 +206,7 @@ internal sealed class PtyAdapter : IExecdPty
             {
                 throw new SandboxInternalException($"PTY WebSocket handshake timed out after {timeout}.", ex);
             }
-            catch (Exception ex) when (ex is not SandboxException)
+            catch (Exception ex) when (ex is not SandboxException and not ObjectDisposedException)
             {
                 throw new SandboxInternalException($"PTY WebSocket handshake failed: {ex.Message}", ex);
             }
@@ -159,6 +217,18 @@ internal sealed class PtyAdapter : IExecdPty
             }
         }
 #endif
+
+        HttpMessageInvoker wsInvoker;
+        try
+        {
+            wsInvoker = GetOrCreateWsInvoker();
+        }
+        catch
+        {
+            linkedCts?.Dispose();
+            timeoutCts?.Dispose();
+            throw;
+        }
 
         var ws = new ClientWebSocket();
         ws.Options.AddSubProtocol(PtyConstants.WebSocketProtocol);
@@ -187,14 +257,14 @@ internal sealed class PtyAdapter : IExecdPty
         {
             _logger.LogDebug("Connecting PTY WebSocket: {WsUri}", wsUri);
 #if NET7_0_OR_GREATER
-            await ws.ConnectAsync(wsUri, _wsInvoker, effectiveToken).ConfigureAwait(false);
+            await ws.ConnectAsync(wsUri, wsInvoker, effectiveToken).ConfigureAwait(false);
 #else
             Task connectTask;
             try
             {
                 connectTask = (Task)ConnectWithInvokerMethod!.Invoke(
                     ws,
-                    new object[] { wsUri, _wsInvoker, effectiveToken })!;
+                    new object[] { wsUri, wsInvoker, effectiveToken })!;
             }
             catch (TargetInvocationException tie) when (tie.InnerException is not null)
             {
@@ -231,10 +301,15 @@ internal sealed class PtyAdapter : IExecdPty
 
             throw new SandboxInternalException($"PTY WebSocket handshake failed: {ex.Message}", ex);
         }
-        catch (Exception ex) when (ex is not SandboxException)
+        catch (Exception ex) when (ex is not SandboxException and not ObjectDisposedException)
         {
             ws.Dispose();
             throw new SandboxInternalException($"PTY WebSocket handshake failed: {ex.Message}", ex);
+        }
+        catch
+        {
+            ws.Dispose();
+            throw;
         }
         finally
         {

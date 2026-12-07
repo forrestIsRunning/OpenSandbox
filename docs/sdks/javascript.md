@@ -319,7 +319,7 @@ Keys must match `[A-Za-z_][A-Za-z0-9_]*`. Values without a single quote are stor
 
 #### Interactive PTY sessions
 
-Create full-duplex PTY or pipe shell sessions and stream stdin, output, window resizes, signals, read-only viewer attachments, replay offsets, and holder takeovers over WebSockets via `sandbox.pty`. Browser runtimes automatically pass `X-EXECD-ACCESS-TOKEN` via `Sec-WebSocket-Protocol` when custom HTTP headers are unavailable. See [Interactive PTY Sessions](/guides/interactive-pty) for details.
+Create full-duplex PTY or pipe shell sessions and stream stdin, output, window resizes, signals, read-only viewer attachments, replay offsets, and holder takeovers over WebSockets via `sandbox.pty`. Browser runtimes automatically pass `X-EXECD-ACCESS-TOKEN` via `Sec-WebSocket-Protocol` when connecting directly or via domain- or URI-routed ingress; `useServerProxy: true` and HTTP-header-only credentials (`OPEN-SANDBOX-API-KEY`, `OpenSandbox-Secure-Access`, `OpenSandbox-Ingress-To`, `Authorization`) require Node.js or a custom `WebSocket` constructor with `allowCustomHeaders: true` and are rejected with `InvalidArgumentException` on standard browser WebSockets. When streaming via `handlers` callbacks without async-iterating `PtyConnection`, set `bufferEvents: false` to disable queue buffering completely (or rely on the default bounded callback pre-attach buffer). See [Interactive PTY Sessions](/guides/interactive-pty) for details.
 
 ```ts
 const created = await sandbox.pty.create({ cwd: "/workspace" });
@@ -732,4 +732,5 @@ Uploads copy each consumed byte chunk before requesting the next one, so produce
 - The SDK can run in browsers, but **streaming file uploads are Node-only**.
 - If you pass `ReadableStream` or `AsyncIterable` for `writeFiles`, the browser will fall back to **buffering in memory** before upload.
 - Reason: browsers do not support streaming `multipart/form-data` bodies with custom boundaries (required by the execd upload API).
+- Browser `sandbox.pty.connect()` supports `X-EXECD-ACCESS-TOKEN` via `Sec-WebSocket-Protocol` over direct or domain-/URI-routed ingress endpoints, and rejects `useServerProxy: true` or HTTP-header-only credentials (`OPEN-SANDBOX-API-KEY`, `OpenSandbox-Secure-Access`, `OpenSandbox-Ingress-To`, `Authorization`) with `InvalidArgumentException` because standard two-argument browser `WebSocket` constructors cannot send custom HTTP upgrade headers.
 :::
